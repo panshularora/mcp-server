@@ -239,6 +239,7 @@ def _make_train_func(script: str, func_args: dict[str, Any] | None = None) -> Ca
     for tl in train_lines:
         wrapped += f"    {tl}\n"
 
+    wrapped = _allow_module_imports(wrapped)
     script_dir = _get_script_dir()
     script_path = os.path.join(script_dir, f"_mcp_train_{uuid.uuid4().hex[:8]}.py")
     with open(script_path, "w") as f:
@@ -247,7 +248,11 @@ def _make_train_func(script: str, func_args: dict[str, Any] | None = None) -> Ca
     code = compile(wrapped, script_path, "exec")
     ns: dict[str, Any] = {}
     exec(code, ns)  # noqa: S102
-    return ns[func_name]
+    func = ns[func_name]
+    # The SDK reads the script back with inspect.getsource(), which starts at this line.
+    # Use the first line of the file, to include a __future__ import above the function.
+    func.__code__ = func.__code__.replace(co_firstlineno=1)
+    return func
 
 
 def _uncalled_train_call(script: str, func_args: dict[str, Any] | None = None) -> list[str]:
@@ -279,6 +284,34 @@ def _uncalled_train_call(script: str, func_args: dict[str, Any] | None = None) -
     if isinstance(train_def, ast.AsyncFunctionDef):
         return ["import asyncio", f"asyncio.run({call_str})"]
     return [call_str]
+
+
+def _allow_module_imports(wrapped: str) -> str:
+    """Rewrite the imports that Python allows at module level only.
+
+    ``from __future__`` imports move to the top of the file. ``from x import *`` stays where
+    it is, because the lines before it can matter (``sys.path``), but runs at module level.
+    """
+    lines = wrapped.encode().split(b"\n")  # ast counts columns in UTF-8 bytes
+    future: list[str] = []
+    # From the last to the first: a change moves what follows it on the same line.
+    for node in reversed(list(ast.walk(ast.parse(wrapped)))):
+        if not isinstance(node, ast.ImportFrom):
+            continue
+        if node.module == "__future__":
+            future += [alias.name for alias in node.names]
+            statement = "pass"
+        elif node.names[0].name == "*":
+            statement = f"exec({ast.unparse(node)!r}, globals())"
+        else:
+            continue
+        first, last = node.lineno - 1, (node.end_lineno or node.lineno) - 1
+        rest = lines[last][node.end_col_offset :]
+        lines[first] = lines[first][: node.col_offset] + statement.encode() + rest
+        lines[first + 1 : last + 1] = [b""] * (last - first)
+    if future:
+        lines.insert(0, f"from __future__ import {', '.join(future)}".encode())
+    return b"\n".join(lines).decode()
 
 
 def _has_train_call(nodes: list[ast.stmt]) -> bool:

@@ -961,6 +961,37 @@ def test_make_train_func_syntax_error():
         _make_train_func("def broken(:\n    pass")
 
 
+def test_make_train_func_keeps_future_imports(capsys: pytest.CaptureFixture[str]) -> None:
+    """The job runs inspect.getsource(func), so the import has to be at the top of that."""
+    func = _make_train_func(
+        '"""Train a model."""\n'
+        "from __future__ import (\n    annotations,\n); import os\n"
+        "def load() -> Dataset:\n    return os.name\n"
+        "print(load.__annotations__)"
+    )
+
+    exec(compile(f"{inspect.getsource(func)}\ntrain()", "<job>", "exec"), {})  # noqa: S102
+
+    assert capsys.readouterr().out == "{'return': 'Dataset'}\n"
+
+
+def test_make_train_func_runs_star_imports_in_place(capsys: pytest.CaptureFixture[str]) -> None:
+    """The lines before the import matter, and functions can use the imported names."""
+    func = _make_train_func(
+        "import sys, types\n"
+        "sys.modules['hparams'] = types.SimpleNamespace(lr=0.1)\n"
+        # Two on one line, after a character that takes two bytes.
+        "'é'; from hparams import *; from math import *\n"
+        "def show():\n    print(lr, floor(pi))\n"
+        "show()"
+    )
+
+    with patch.dict("sys.modules"):
+        func()
+
+    assert capsys.readouterr().out == "0.1 3\n"
+
+
 def test_make_train_func_args_appear_as_params():
     func = _make_train_func("print(lr)", func_args={"lr": 0.001, "epochs": 5})
     source = inspect.getsource(func)
