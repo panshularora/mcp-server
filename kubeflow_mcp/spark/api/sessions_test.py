@@ -319,6 +319,31 @@ class TestCreateFailsAfterProvisioning:
         assert "Spark extra" in out["error"]
 
 
+class TestCreateStopsPortForward:
+    @pytest.mark.parametrize("failure", [None, RuntimeError("driver unreachable")])
+    def test_port_forward_does_not_outlive_the_call(self, monkeypatch, failure):
+        """Runs the SDK's own connect(), so it fails if the SDK stops handing out the process."""
+        spark = pytest.importorskip("kubeflow.spark")
+        from kubeflow.spark.backends.kubernetes import backend as sdk
+
+        monkeypatch.setenv("SPARK_CONNECT_READY_DELAY_SEC", "0")
+        monkeypatch.setattr(sdk, "SparkSession", MagicMock())
+        sdk.SparkSession.builder.remote.return_value.getOrCreate.side_effect = failure
+        process = MagicMock()
+        process.poll.return_value = None
+        client = object.__new__(spark.SparkClient)
+        client.backend = object.__new__(sdk.KubernetesBackend)
+        client.backend.get_connect_url = lambda _: ("sc://127.0.0.1:15002", process)
+        for method in ("_create_session", "_wait_for_session_ready", "get_session"):
+            setattr(client.backend, method, lambda *_, **__: make_spark_session_info("etl"))
+
+        with patch.object(sessions, "get_spark_client_for_namespace", return_value=client):
+            out = sessions.create_spark_session(name="etl", namespace="default", confirmed=True)
+
+        assert out["success"] is (failure is None)
+        process.kill.assert_called_once_with()
+
+
 class TestCreateConflictRecovery:
     @pytest.mark.parametrize("managed", [False, True])
     @pytest.mark.parametrize("wrapped", [False, True])

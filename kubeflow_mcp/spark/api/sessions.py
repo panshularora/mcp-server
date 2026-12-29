@@ -14,6 +14,7 @@
 
 """Lifecycle tools for SparkConnect sessions (create / delete)."""
 
+import copy
 import logging
 import math
 import re
@@ -261,6 +262,25 @@ def _validate_confirmation(confirmed: bool) -> ToolError | None:
     return None
 
 
+def _record_port_forwards(client: Any, processes: list[Any]) -> Any:
+    """Return a copy of the client that adds each ``kubectl port-forward`` it starts to the list.
+
+    It is a copy because the client is cached, and other calls may be using it.
+    """
+    client = copy.copy(client)
+    client.backend = copy.copy(client.backend)
+    get_connect_url = client.backend.get_connect_url
+
+    def recorder(*args: Any, **kwargs: Any) -> tuple[str, Any]:
+        url, process = get_connect_url(*args, **kwargs)
+        if process is not None:  # None inside the cluster.
+            processes.append(process)
+        return url, process
+
+    client.backend.get_connect_url = recorder
+    return client
+
+
 def create_spark_session(
     name: str | None = None,
     num_executors: int | None = None,
@@ -363,10 +383,11 @@ def create_spark_session(
         ).model_dump()
 
     creation_id = uuid.uuid4().hex
+    port_forwards: list[Any] = []
     try:
         from kubeflow.spark import Driver, Executor, Labels, Name
 
-        client = get_spark_client_for_namespace(namespace)
+        client = _record_port_forwards(get_spark_client_for_namespace(namespace), port_forwards)
 
         executor = None
         if num_executors is not None or executor_resources is not None:
@@ -439,6 +460,11 @@ def create_spark_session(
                 else None
             ),
         ).model_dump()
+    finally:
+        # The SDK leaves them running after connect().
+        for process in port_forwards:
+            with process:  # Waits until it has ended and closes its pipe.
+                process.kill()
 
 
 def _ownership_guard_error(name: str, ns: str | None) -> ToolError | None:
